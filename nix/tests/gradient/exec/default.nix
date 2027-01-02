@@ -237,6 +237,7 @@ in {
           postgresql.package = pkgs.postgresql_19;
           gradient = {
             enable = true;
+            scheduler.minPollIntervalSecs = 10;
             reverseProxy.nginx.enable = true;
             postgres.enable = true;
             domain = "gradient.local";

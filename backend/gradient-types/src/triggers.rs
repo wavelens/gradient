@@ -14,19 +14,21 @@ pub use gradient_api_types::MissingChannelBranchError;
 pub use gradient_api_types::{
     ChangedFilePathFilter, DEFAULT_NIX_CHANNEL_POLLING_INTERVAL_SECS,
     MAX_TRIGGER_PATH_FILTER_PATTERN_CHARACTER_COUNT, MAX_TRIGGER_PATH_FILTER_PATTERN_COUNT,
-    MAX_WORD_CHARACTER_COUNT, MIN_INTERVAL_SECONDS, TriggerConfig, TriggerConfigError,
-    github_action_name,
+    MAX_WORD_CHARACTER_COUNT, MIN_CRON_INTERVAL_SECONDS, MIN_POLL_INTERVAL_SECONDS, TriggerConfig,
+    TriggerConfigError, github_action_name,
 };
 pub use gradient_entity::task::{ConcurrencyPolicy, TaskKind};
 pub use gradient_entity::task_trigger::TriggerType;
 
 const POLLING_JITTER_PCT: u32 = 10;
 
-pub fn next_poll_time_with_jitter(
+pub fn next_poll_due_time(
     trigger_id: TaskTriggerId,
     last_fired_at: NaiveDateTime,
     interval_secs: u32,
+    min_poll_interval_secs: u32,
 ) -> NaiveDateTime {
+    let interval_secs = interval_secs.max(min_poll_interval_secs);
     let jitter = polling_jitter_secs(trigger_id, last_fired_at, interval_secs);
     last_fired_at + chrono::Duration::seconds(i64::from(interval_secs) + i64::from(jitter))
 }
@@ -64,16 +66,16 @@ mod tests {
         })]
 
         #[test]
-        fn next_poll_time_with_jitter_is_deterministic_and_within_bounds(
+        fn next_poll_due_time_is_deterministic_and_within_bounds(
             id in proptest::prelude::any::<u128>(),
             last_secs in 0_i64..=4_102_444_800,
             interval in proptest::prelude::any::<u32>(),
         ) {
             let id = TaskTriggerId::new(uuid::Uuid::from_u128(id));
             let last = chrono::DateTime::from_timestamp(last_secs, 0).unwrap().naive_utc();
-            let next = next_poll_time_with_jitter(id, last, interval);
+            let next = next_poll_due_time(id, last, interval, 1);
             let waited = (next - last).num_seconds();
-            proptest::prop_assert_eq!(next, next_poll_time_with_jitter(id, last, interval));
+            proptest::prop_assert_eq!(next, next_poll_due_time(id, last, interval, 1));
             proptest::prop_assert!(waited >= i64::from(interval));
             proptest::prop_assert!(waited <= i64::from(interval) + i64::from(interval / 10));
         }
@@ -92,7 +94,7 @@ mod tests {
     fn polling_jitter_zero_when_interval_below_threshold() {
         let last = dt("2026-05-06 10:00:00");
         assert_eq!(
-            next_poll_time_with_jitter(TaskTriggerId::now_v7(), last, 9),
+            next_poll_due_time(TaskTriggerId::now_v7(), last, 9, 1),
             dt("2026-05-06 10:00:09")
         );
     }
@@ -211,16 +213,15 @@ mod tests {
     }
 
     #[test]
-    fn polling_under_10_seconds_rejected() {
-        let cfg = TriggerConfig::Polling {
-            interval_secs: 5,
-            branch: None,
-            path_filter: ChangedFilePathFilter::default(),
-        };
-        assert!(matches!(
-            cfg.validate(),
-            Err(TriggerConfigError::PollingIntervalTooSmall)
-        ));
+    fn a_polling_interval_of_zero_is_rejected_and_one_second_is_accepted() {
+        for trigger_type in [TriggerType::Polling, TriggerType::NixChannelPolling] {
+            let row = |interval_secs: u32| serde_json::json!({ "interval_secs": interval_secs });
+            assert!(matches!(
+                TriggerConfig::parse_row(trigger_type, &row(0)),
+                Err(TriggerConfigError::PollingIntervalTooSmall)
+            ));
+            TriggerConfig::parse_row(trigger_type, &row(1)).unwrap();
+        }
     }
 
     #[test]

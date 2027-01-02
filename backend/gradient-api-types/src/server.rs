@@ -77,6 +77,8 @@ pub struct ServerConfig {
     /// Limit for cached NAR storage across the instance, in GB (`cache.maxStorageGb`). This field does not exist when the limit is off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_cached_nar_storage_gb: Option<u32>,
+    /// Smallest number of seconds between two polls of a trigger (`scheduler.minPollIntervalSecs`).
+    pub min_poll_interval_secs: u32,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, utoipa::ToSchema)]

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use clap::{Args, ValueEnum};
 use gradient_derive::config_group;
@@ -49,4 +49,41 @@ pub struct SchedulerArgs {
     /// no connected workers remain.
     #[arg(default_value = "3600")]
     pub input_fetch_timeout_secs: NonZeroU64,
+
+    /// Minimum seconds between two polls of a repository polling trigger or a Nix channel polling
+    /// trigger. This value is the poll interval for triggers with a shorter interval. Scans for due
+    /// triggers happen every 5 seconds.
+    #[arg(default_value = "60")]
+    #[show_in_admin_config_view]
+    pub min_poll_interval_secs: NonZeroU32,
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Cli;
+    use clap::{CommandFactory, error::ErrorKind};
+    use std::num::NonZeroU32;
+
+    fn parse_min_poll_interval(arguments: &[&str]) -> Result<u32, ErrorKind> {
+        Cli::command()
+            .mut_args(|arg| arg.env(None))
+            .try_get_matches_from([&["gradient-server"], arguments].concat())
+            .map(|matches| {
+                matches
+                    .get_one::<NonZeroU32>("scheduler-min-poll-interval-secs")
+                    .map_or(0, |seconds| seconds.get())
+            })
+            .map_err(|error| error.kind())
+    }
+
+    #[test]
+    fn the_minimum_poll_interval_is_60_seconds_by_default_and_never_zero() {
+        let flag = "--scheduler-min-poll-interval-secs";
+        assert_eq!(parse_min_poll_interval(&[]), Ok(60));
+        assert_eq!(parse_min_poll_interval(&[flag, "1"]), Ok(1));
+        assert_eq!(
+            parse_min_poll_interval(&[flag, "0"]),
+            Err(ErrorKind::ValueValidation)
+        );
+    }
 }

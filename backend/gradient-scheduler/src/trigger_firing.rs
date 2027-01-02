@@ -10,7 +10,7 @@ use std::time::Duration;
 use chrono::{NaiveDateTime, Utc};
 
 use gradient_types::TaskTriggerId;
-use gradient_types::triggers::next_poll_time_with_jitter;
+use gradient_types::triggers::next_poll_due_time;
 
 pub(crate) const HEAD_RESOLVE_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 pub(crate) const MAX_CHECK_ATTEMPTS: i32 = 5;
@@ -21,11 +21,13 @@ pub(crate) fn polling_due(
     last_fired_at: Option<NaiveDateTime>,
     rate_limit_reset_at: Option<NaiveDateTime>,
     interval_secs: u32,
+    min_poll_interval_secs: u32,
     now: NaiveDateTime,
 ) -> bool {
     rate_limit_reset_at.is_none_or(|reset| now >= reset)
-        && last_fired_at
-            .is_none_or(|t| now >= next_poll_time_with_jitter(trigger_id, t, interval_secs))
+        && last_fired_at.is_none_or(|t| {
+            now >= next_poll_due_time(trigger_id, t, interval_secs, min_poll_interval_secs)
+        })
 }
 
 pub(crate) fn cron_due(cron_expr: &str, after: NaiveDateTime, now: NaiveDateTime) -> bool {
@@ -61,7 +63,7 @@ use gradient_sources::{
     get_commit_info,
 };
 use gradient_types::triggers::{
-    ChangedFilePathFilter, MIN_INTERVAL_SECONDS, TriggerConfig, TriggerType,
+    ChangedFilePathFilter, MIN_CRON_INTERVAL_SECONDS, TriggerConfig, TriggerType,
 };
 use gradient_types::*;
 use gradient_util::supervision::{Pass, PassError};
@@ -101,10 +103,11 @@ pub(crate) async fn fire_once(db: &DbContext) -> anyhow::Result<()> {
     }
     let tasks = tasks_of(&db.worker_db, &triggers).await?;
 
+    let min_poll_interval_secs = db.config.scheduler.min_poll_interval_secs.get();
     let due: Vec<TriggerFire> = triggers
         .iter()
         .filter(|trig| tasks.get(&trig.task).is_some_and(|task| task.active))
-        .filter_map(|trig| due_fire(trig, now))
+        .filter_map(|trig| due_fire(trig, min_poll_interval_secs, now))
         .collect();
     if due.is_empty() {
         return Ok(());
@@ -258,7 +261,11 @@ fn parse_config(trig: &ept::Model) -> Option<TriggerConfig> {
     }
 }
 
-fn due_fire(trig: &ept::Model, now: NaiveDateTime) -> Option<TriggerFire> {
+fn due_fire(
+    trig: &ept::Model,
+    min_poll_interval_secs: u32,
+    now: NaiveDateTime,
+) -> Option<TriggerFire> {
     let due = match parse_config(trig)? {
         TriggerConfig::Polling { interval_secs, .. }
         | TriggerConfig::NixChannelPolling { interval_secs, .. } => polling_due(
@@ -266,11 +273,12 @@ fn due_fire(trig: &ept::Model, now: NaiveDateTime) -> Option<TriggerFire> {
             trig.last_fired_at,
             trig.rate_limit_reset_at,
             interval_secs,
+            min_poll_interval_secs,
             now,
         ),
         TriggerConfig::Time { cron, .. } => {
             trig.last_fired_at.is_none_or(|last_fired_at| {
-                now - last_fired_at >= chrono::Duration::seconds(MIN_INTERVAL_SECONDS.into())
+                now - last_fired_at >= chrono::Duration::seconds(MIN_CRON_INTERVAL_SECONDS.into())
             }) && cron_due(&cron, trig.last_fired_at.unwrap_or(trig.created_at), now)
         }
         _ => false,
@@ -681,9 +689,10 @@ mod tests {
             Some(now),
             Some(reset),
             300,
+            1,
             dt("2030-01-01 11:39:59")
         ));
-        assert!(polling_due(trigger, Some(now), Some(reset), 300, reset));
+        assert!(polling_due(trigger, Some(now), Some(reset), 300, 1, reset));
 
         let db = WorkerDb::new(mock_db().append_exec_results([exec_ok()]).into_connection());
         let trig = ept::Model {
@@ -752,8 +761,31 @@ mod tests {
             last_fired_at: Some(now - chrono::Duration::seconds(seconds)),
             ..Default::default()
         };
-        assert_eq!(due_fire(&fired_seconds_ago(9), now), None);
-        assert!(due_fire(&fired_seconds_ago(10), now).is_some());
+        assert_eq!(due_fire(&fired_seconds_ago(9), 60, now), None);
+        assert!(due_fire(&fired_seconds_ago(10), 60, now).is_some());
+    }
+
+    #[test]
+    fn a_poll_waits_for_the_larger_of_the_trigger_interval_and_the_server_minimum() {
+        let now = dt("2026-05-06 10:00:00");
+        let due = |interval_secs: u32, minimum: u32, seconds_ago: i64| {
+            let trigger = ept::Model {
+                id: tid(),
+                trigger_type: TriggerType::Polling,
+                config: serde_json::json!({ "interval_secs": interval_secs }),
+                active: true,
+                last_fired_at: Some(now - chrono::Duration::seconds(seconds_ago)),
+                ..Default::default()
+            };
+            due_fire(&trigger, minimum, now).is_some()
+        };
+        assert!(!due(10, 60, 59));
+        assert!(due(10, 60, 66));
+        assert!(!due(10, 10, 9));
+        assert!(due(10, 10, 11));
+        assert!(due(1, 1, 1));
+        assert!(!due(300, 60, 299));
+        assert!(due(300, 60, 330));
     }
 
     #[test]
@@ -768,7 +800,7 @@ mod tests {
             created_at: now - chrono::Duration::days(365),
             ..Default::default()
         };
-        assert_eq!(due_fire(&trig, now), None);
+        assert_eq!(due_fire(&trig, 60, now), None);
     }
 
     #[tokio::test]
@@ -816,6 +848,7 @@ mod tests {
             None,
             None,
             60,
+            1,
             dt("2026-05-06 10:00:00")
         ));
     }
@@ -827,6 +860,7 @@ mod tests {
             Some(dt("2026-05-06 10:00:00")),
             None,
             60,
+            1,
             dt("2026-05-06 10:00:30")
         ));
     }
@@ -839,6 +873,7 @@ mod tests {
             Some(dt("2026-05-06 10:00:00")),
             None,
             60,
+            1,
             dt("2026-05-06 10:01:30")
         ));
     }
@@ -847,10 +882,10 @@ mod tests {
     fn polling_does_not_fire_before_interval_plus_jitter() {
         let id = TaskTriggerId::now_v7();
         let last = dt("2026-05-06 10:00:00");
-        let exactly_at = next_poll_time_with_jitter(id, last, 100);
+        let exactly_at = next_poll_due_time(id, last, 100, 1);
         let just_before = exactly_at - chrono::Duration::seconds(1);
-        assert!(!polling_due(id, Some(last), None, 100, just_before));
-        assert!(polling_due(id, Some(last), None, 100, exactly_at));
+        assert!(!polling_due(id, Some(last), None, 100, 1, just_before));
+        assert!(polling_due(id, Some(last), None, 100, 1, exactly_at));
     }
 
     #[test]

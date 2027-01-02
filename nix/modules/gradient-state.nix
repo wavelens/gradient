@@ -1121,7 +1121,7 @@
     patterns = types.listOf types.str;
   in types.submodule {
     options = {
-      interval_secs = makeNullableOption types.ints.positive "Seconds between two checks for the `polling` or `nix_channel_polling` trigger. The minimum value is 10. Use 300 for `polling` and 3600 for `nix_channel_polling` when the value is null.";
+      interval_secs = makeNullableOption types.ints.positive "Seconds between two checks for the `polling` or `nix_channel_polling` trigger. The minimum value is 1. Use 300 for `polling` and 3600 for `nix_channel_polling` when the value is null.";
       branch = makeNullableOption types.str "The branch that `polling`, `time`, `post_request`, or `nix_channel_polling` triggers evaluate. The remote HEAD is the source for `null`.";
       cron = makeNullableOption types.str "Cron schedule for the `time` trigger in UTC (5 fields (`min hour dom mon dow`) or 6 fields (`sec min hour dom mon dow`)).";
       branches = makeNullableOption patterns "Branch patterns for `reporter_push`, `reporter_pull_request` or `reporter_pull_request_comment` triggers (for example, `[ \"main\" \"release/*\" ]`). An empty list or `null` matches all branches.";
@@ -1172,7 +1172,7 @@
           Type-specific configuration. Its shape depends on `type`.
 
           - `polling` takes `{ interval_secs = 300; branch = "main"; }`. The interval is at
-            least 10 seconds, and `branch` defaults to the remote HEAD.
+            least 1 second, and `branch` defaults to the remote HEAD.
           - `reporter_push` takes
             `{ branches = [ "main" "release/*" ]; tags = [ ]; releases_only = false; include_flake_inputs = false; }`.
             The task's Git host connection can receive a push report for a repo of a tracked flake input. That report can also make `include_flake_inputs = true` start an update of the task's flake inputs. Use

@@ -151,6 +151,7 @@ pkgs.testers.runNixOSTest ({ pkgs, lib, ... }: {
       services = {
         gradient = {
           enable = true;
+          scheduler.minPollIntervalSecs = 10;
           reverseProxy.nginx.enable = true;
           postgres = {
             enable = true;

@@ -18,6 +18,11 @@ The sections for each release deal only with admin work before, during and after
 
 Many database migrations of this release stop the server start with an error after 5 seconds without a table lock. Another database connection can hold that lock, for example a backup in progress. End that connection and restart the server. The next start can continue with the failed migration.
 
+### Minimum Polling Interval
+
+- Polling triggers for repositories and Nix channels run at most once every 60 seconds by default. Saved triggers, state files and `gradient.toml` files with shorter intervals continue to work and poll every 60 seconds.
+- Set `services.gradient.scheduler.minPollIntervalSecs` to poll more often (minimum 1 second).
+
 ### API Key Permissions per Project and Cache
 
 - Database migrations move the project or cache that an API key was restricted to into new lists for each key. The scope of each existing key does not change.

@@ -460,7 +460,7 @@ async fn create_polling_trigger_interval_too_small_returns_400() {
         .post(BASE_URL)
         .add_header("authorization", format!("Bearer {}", token))
         .json(&serde_json::json!({
-            "config": {"type": "polling", "interval_secs": 5}
+            "config": {"type": "polling", "interval_secs": 0}
         }))
         .await;
 

@@ -43,7 +43,7 @@ pub use gradient_api_types::{
     RepositoryFetchStatus, TaskDetailsResponse, TaskResponse,
 };
 use gradient_db::evaluations::LatestEvaluation;
-use gradient_types::triggers::{TriggerConfig, next_poll_time_with_jitter};
+use gradient_types::triggers::{TriggerConfig, next_poll_due_time};
 use gradient_types::{MTask, MTaskTrigger};
 use std::collections::BTreeSet;
 
@@ -57,6 +57,7 @@ impl ActiveTriggerBranchesAndNextPollTime {
     pub(crate) fn of<'a>(
         task: &MTask,
         triggers: impl IntoIterator<Item = &'a MTaskTrigger>,
+        min_poll_interval_secs: u32,
     ) -> Self {
         let mut branches = BTreeSet::new();
         let mut next_poll: Option<chrono::NaiveDateTime> = None;
@@ -72,7 +73,7 @@ impl ActiveTriggerBranchesAndNextPollTime {
                 && task.active
             {
                 let due = trigger.last_fired_at.map_or(trigger.created_at, |t| {
-                    next_poll_time_with_jitter(trigger.id, t, interval_secs)
+                    next_poll_due_time(trigger.id, t, interval_secs, min_poll_interval_secs)
                 });
                 next_poll = Some(next_poll.map_or(due, |n| n.min(due)));
             }
@@ -128,6 +129,7 @@ pub fn build_task_response_from_task_row_latest_evaluation_recent_evaluation_bar
     recent_evaluations: Vec<HistoryBar>,
     triggers: &[MTaskTrigger],
     permissions: PermissionMask,
+    min_poll_interval_secs: u32,
 ) -> TaskResponse {
     let repository_fetch = repository_fetch_status_for_task_row_when_caller_can_edit_task(
         &task,
@@ -136,7 +138,7 @@ pub fn build_task_response_from_task_row_latest_evaluation_recent_evaluation_bar
     let ActiveTriggerBranchesAndNextPollTime {
         branches,
         next_polling_trigger_check_at,
-    } = ActiveTriggerBranchesAndNextPollTime::of(&task, triggers);
+    } = ActiveTriggerBranchesAndNextPollTime::of(&task, triggers, min_poll_interval_secs);
     TaskResponse {
         id: task.id,
         project: task.project,
@@ -186,6 +188,7 @@ pub fn build_task_details_response_from_task_row_queue_summary_last_evaluations_
     last_evaluations: Vec<EvaluationSummary>,
     triggers: &[MTaskTrigger],
     permissions: PermissionMask,
+    min_poll_interval_secs: u32,
 ) -> TaskDetailsResponse {
     let repository_fetch = repository_fetch_status_for_task_row_when_caller_can_edit_task(
         &task,
@@ -194,7 +197,7 @@ pub fn build_task_details_response_from_task_row_queue_summary_last_evaluations_
     let ActiveTriggerBranchesAndNextPollTime {
         branches,
         next_polling_trigger_check_at,
-    } = ActiveTriggerBranchesAndNextPollTime::of(&task, triggers);
+    } = ActiveTriggerBranchesAndNextPollTime::of(&task, triggers, min_poll_interval_secs);
     TaskDetailsResponse {
         id: task.id,
         name: task.name,
@@ -390,12 +393,35 @@ mod trigger_summary_tests {
                 false,
             ),
         ];
-        let summary = ActiveTriggerBranchesAndNextPollTime::of(&task, &triggers);
+        let summary = ActiveTriggerBranchesAndNextPollTime::of(&task, &triggers, 1);
         assert_eq!(summary.branches, vec![None, Some("release".to_owned())]);
         assert_eq!(
             summary.next_polling_trigger_check_at,
             Some(at("2026-11-01 10:00:00"))
         );
+    }
+
+    #[test]
+    fn the_next_check_of_a_short_interval_waits_for_the_server_minimum() {
+        let task = MTask {
+            id: TaskId::now_v7(),
+            active: true,
+            ..Default::default()
+        };
+        let mut polling = trigger(
+            &task,
+            TriggerConfig::Polling {
+                interval_secs: 10,
+                branch: None,
+                path_filter: ChangedFilePathFilter::default(),
+            },
+            true,
+        );
+        polling.last_fired_at = Some(at("2026-11-01 12:00:00"));
+        let due = ActiveTriggerBranchesAndNextPollTime::of(&task, &[polling], 60)
+            .next_polling_trigger_check_at
+            .unwrap();
+        assert!((at("2026-11-01 12:01:00")..=at("2026-11-01 12:01:06")).contains(&due));
     }
 
     #[test]
@@ -416,14 +442,14 @@ mod trigger_summary_tests {
         );
         polling.last_fired_at = Some(at("2026-11-01 12:00:00"));
         let triggers = [polling];
-        let due = ActiveTriggerBranchesAndNextPollTime::of(&task, &triggers)
+        let due = ActiveTriggerBranchesAndNextPollTime::of(&task, &triggers, 1)
             .next_polling_trigger_check_at
             .unwrap();
         assert!((at("2026-11-01 12:01:40")..=at("2026-11-01 12:01:50")).contains(&due));
 
         task.active = false;
         assert_eq!(
-            ActiveTriggerBranchesAndNextPollTime::of(&task, &triggers)
+            ActiveTriggerBranchesAndNextPollTime::of(&task, &triggers, 1)
                 .next_polling_trigger_check_at,
             None
         );

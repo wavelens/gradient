@@ -87,6 +87,7 @@ pub const MAX_WORD_CHARACTER_COUNT: usize = 64;
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TriggerConfig {
     Polling {
+        #[schema(minimum = 1)]
         interval_secs: u32,
         #[serde(default)]
         branch: Option<String>,
@@ -130,6 +131,7 @@ pub enum TriggerConfig {
         path_filter: ChangedFilePathFilter,
     },
     NixChannelPolling {
+        #[schema(minimum = 1)]
         interval_secs: u32,
         #[serde(default)]
         branch: Option<String>,
@@ -189,11 +191,12 @@ impl ChangedFilePathFilter {
     }
 }
 
-pub const MIN_INTERVAL_SECONDS: u32 = 10;
+pub const MIN_POLL_INTERVAL_SECONDS: u32 = 1;
+pub const MIN_CRON_INTERVAL_SECONDS: u32 = 10;
 
 #[derive(Debug, Error)]
 pub enum TriggerConfigError {
-    #[error("polling interval_secs must be at least 10")]
+    #[error("polling interval_secs must be at least {}", MIN_POLL_INTERVAL_SECONDS)]
     PollingIntervalTooSmall,
     #[error("invalid cron expression: {0}")]
     InvalidCron(String),
@@ -245,7 +248,7 @@ impl TriggerConfig {
     pub fn validate(&self) -> Result<(), TriggerConfigError> {
         match self {
             Self::Polling { interval_secs, .. } | Self::NixChannelPolling { interval_secs, .. }
-                if *interval_secs < MIN_INTERVAL_SECONDS =>
+                if *interval_secs < MIN_POLL_INTERVAL_SECONDS =>
             {
                 return Err(TriggerConfigError::PollingIntervalTooSmall);
             }
@@ -295,13 +298,13 @@ impl TriggerConfig {
             .parse::<cron::Schedule>()
             .map_err(|e| TriggerConfigError::InvalidCron(e.to_string()))?;
         let fire_times: Vec<_> = schedule.upcoming(chrono::Utc).take(100).collect();
-        let shortest = chrono::Duration::seconds(MIN_INTERVAL_SECONDS.into());
+        let shortest = chrono::Duration::seconds(MIN_CRON_INTERVAL_SECONDS.into());
         if fire_times
             .windows(2)
             .any(|pair| pair[1] - pair[0] < shortest)
         {
             return Err(TriggerConfigError::CronFrequencyTooHigh {
-                min_seconds: MIN_INTERVAL_SECONDS,
+                min_seconds: MIN_CRON_INTERVAL_SECONDS,
             });
         }
         Ok(())
