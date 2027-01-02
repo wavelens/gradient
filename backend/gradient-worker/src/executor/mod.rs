@@ -683,9 +683,12 @@ impl JobExecutor {
             abort,
         };
         if member == eval_split::SplitMember::Companion {
-            return eval_split::run_companion(context, updater)
-                .await
-                .inspect_err(|error| drv_reader.exclude_folders_if_retryable(error));
+            return eval::release_evaluators_after_evaluation(
+                &**evaluator.resolver(),
+                eval_split::run_companion(context, updater),
+            )
+            .await
+            .inspect_err(|error| drv_reader.exclude_folders_if_retryable(error));
         }
 
         let fetched = self.fetch_flake(job, updater, credentials).await?;
@@ -708,9 +711,12 @@ impl JobExecutor {
             fetched.input_paths,
         );
         let _g = updater.phase(JobPhase::EvalDerivations);
-        eval_split::run_primary(context, &fetched.source_path, push, updater)
-            .await
-            .inspect_err(|error| drv_reader.exclude_folders_if_retryable(error))
+        eval::release_evaluators_after_evaluation(
+            &**evaluator.resolver(),
+            eval_split::run_primary(context, &fetched.source_path, push, updater),
+        )
+        .await
+        .inspect_err(|error| drv_reader.exclude_folders_if_retryable(error))
     }
 
     fn create_derivation_reader(&self) -> Arc<FsDrvReader> {
@@ -747,17 +753,21 @@ impl JobExecutor {
                         .await?;
                     let _g = updater.phase(JobPhase::EvalDerivations);
                     let drv_reader = self.create_derivation_reader();
-                    eval::evaluate_derivations(
-                        &self
-                            .evaluator
-                            .evaluator_for_single_evaluation_job_with_own_statistics(Arc::clone(
-                                &drv_reader,
-                            )),
-                        &drv_reader,
-                        job,
-                        local_flake_path,
-                        updater,
-                        &mut abort.clone(),
+                    let evaluator = self
+                        .evaluator
+                        .evaluator_for_single_evaluation_job_with_own_statistics(Arc::clone(
+                            &drv_reader,
+                        ));
+                    eval::release_evaluators_after_evaluation(
+                        &**evaluator.resolver(),
+                        eval::evaluate_derivations(
+                            &evaluator,
+                            &drv_reader,
+                            job,
+                            local_flake_path,
+                            updater,
+                            &mut abort.clone(),
+                        ),
                     )
                     .await
                     .inspect_err(|error| drv_reader.exclude_folders_if_retryable(error))?;
@@ -767,18 +777,22 @@ impl JobExecutor {
                         .await?;
                     let _g = updater.phase(JobPhase::EvalFlake);
                     let drv_reader = self.create_derivation_reader();
-                    eval::evaluate_dependency_descriptions(
-                        &self
-                            .evaluator
-                            .evaluator_for_single_evaluation_job_with_own_statistics(Arc::clone(
-                                &drv_reader,
-                            )),
-                        &drv_reader,
-                        job,
-                        query,
-                        local_flake_path,
-                        updater,
-                        &mut abort.clone(),
+                    let evaluator = self
+                        .evaluator
+                        .evaluator_for_single_evaluation_job_with_own_statistics(Arc::clone(
+                            &drv_reader,
+                        ));
+                    eval::release_evaluators_after_evaluation(
+                        &**evaluator.resolver(),
+                        eval::evaluate_dependency_descriptions(
+                            &evaluator,
+                            &drv_reader,
+                            job,
+                            query,
+                            local_flake_path,
+                            updater,
+                            &mut abort.clone(),
+                        ),
                     )
                     .await
                     .inspect_err(|error| drv_reader.exclude_folders_if_retryable(error))?;
