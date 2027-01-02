@@ -86,6 +86,12 @@ sequenceDiagram
 
 - `QueuedAndRunningWork` tells the proxy the amount of work for its VMs. `queued` has one total per architecture, `builtin` included. `running` has one total per added worker.
 - Each total has the number of jobs, the number of exec jobs, core seconds, millicores and RAM.
+- `queued_by_job_size` can split `queued` by job size (protocol 81 and later). Each entry can store totals for all jobs of one architecture, with an expected average CPU use of up to `max_job_cores` cores and an expected RAM peak of up to `job_ram_mb`.
+- Use `max_job_cores` values that start at 1 and double each step and `job_ram_mb` values that start at 2048 and double each step. Count each job once, in the entry with the smallest limits that fit it. Omit entries with no jobs.
+- The limits for a job shared by several proxies come from the whole job, not from the share of one proxy.
+- Separate rounding of each entry can make the sum of the entries exceed `queued` when proxies share a job. Use `queued` for the total.
+- Exec jobs use the configured cores and RAM of their guest instead of expected values.
+- `job_ram_mb` is the memory that the job itself must have. Compare it with the free memory available to the build, not with the total RAM of the VM. After an out-of-memory kill of a build, `job_ram_mb` is at least the memory that the next attempt must have, even when the predicted RAM peak is lower.
 - `queued` counts only jobs that can start on one of the VM kinds of the proxy.
 - Input fetches that no connected worker can accept belong to `builtin`. A fetch that failed on an added worker can no longer count at that worker's proxy.
 - Proxies that can take the same job get equal shares of its amounts.

@@ -2312,8 +2312,39 @@ fn proxy_server_messages() -> [crate::messages::ServerMessage; 2] {
         ServerMessage::QueuedAndRunningWork {
             queued: vec![("x86_64-linux".into(), totals)],
             running: vec![("w1".into(), totals)],
+            queued_by_job_size: vec![],
         },
     ]
+}
+
+#[test]
+fn queued_work_by_job_size_is_dropped_for_a_peer_before_version_81() {
+    use crate::codec::{from_bytes, to_bytes};
+    use crate::messages::ServerMessage;
+    use crate::types::{JobSizeTotals, JobTotals};
+
+    let totals = JobTotals {
+        jobs: 2,
+        ..Default::default()
+    };
+    let report = |queued_by_job_size| ServerMessage::QueuedAndRunningWork {
+        queued: vec![("x86_64-linux".into(), totals)],
+        running: vec![],
+        queued_by_job_size,
+    };
+    let by_job_size = vec![JobSizeTotals {
+        architecture: "x86_64-linux".into(),
+        max_job_cores: 4,
+        job_ram_mb: 8_192,
+        totals,
+    }];
+    let received_at = |version| {
+        let bytes = to_bytes(&report(by_job_size.clone()), version).unwrap();
+        from_bytes::<ServerMessage>(bytes, version).unwrap()
+    };
+
+    assert_eq!(received_at(81), report(by_job_size.clone()));
+    assert_eq!(received_at(80), report(vec![]));
 }
 
 #[test]

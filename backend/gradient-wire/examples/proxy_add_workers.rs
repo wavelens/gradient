@@ -143,7 +143,9 @@ fn write_server_message_json_lines(message: ServerMessage) {
                 println!("{line}");
             }
         }
-        ServerMessage::QueuedAndRunningWork { queued, running } => println!(
+        ServerMessage::QueuedAndRunningWork {
+            queued, running, ..
+        } => println!(
             "{}",
             json!({ "queued": totals_by_name(queued), "running": totals_by_name(running) })
         ),

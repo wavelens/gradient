@@ -1083,22 +1083,34 @@ impl SchedulerCore {
         self.update_input_fetch_vm_needs();
         let server_draining = self.server_draining.is_draining().await;
         for proxy in proxies {
-            let queued = if server_draining {
-                Vec::new()
-            } else {
-                self.tracker.proxy_queued_work_by_architecture(&proxy)
-            };
-            let totals = ProxyWorkTotals {
-                queued,
+            let mut totals = ProxyWorkTotals {
                 running: self.proxy_remaining_work_by_worker(&proxy),
+                ..ProxyWorkTotals::default()
             };
+            if !server_draining {
+                totals.queued = self.tracker.proxy_queued_work_by_architecture(&proxy);
+                totals.queued_by_job_size = self
+                    .tracker
+                    .proxy_queued_work_by_architecture_and_job_size(&proxy);
+            }
             let to_send = self
                 .last_sent_work_totals_by_proxy
                 .get_mut(&proxy)
                 .and_then(|last| last.update_sent_totals(totals, now));
-            if let Some(ProxyWorkTotals { queued, running }) = to_send {
-                self.pool
-                    .signal(&proxy, SessionSignal::WorkTotals { queued, running });
+            if let Some(ProxyWorkTotals {
+                queued,
+                running,
+                queued_by_job_size,
+            }) = to_send
+            {
+                self.pool.signal(
+                    &proxy,
+                    SessionSignal::WorkTotals {
+                        queued,
+                        running,
+                        queued_by_job_size,
+                    },
+                );
             }
         }
     }

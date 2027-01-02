@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use gradient_wire::types::JobTotals;
+use gradient_wire::types::{JobSizeTotals, JobTotals};
 
 use crate::actor::should_send_demand;
 
@@ -17,6 +17,7 @@ const MIN_RECALC_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) struct ProxyWorkTotals {
     pub queued: Vec<(String, JobTotals)>,
     pub running: Vec<(String, JobTotals)>,
+    pub queued_by_job_size: Vec<JobSizeTotals>,
 }
 
 #[derive(Debug, Default)]
@@ -52,20 +53,42 @@ impl ProxyWorkTotalsLastCalculationAndSend {
     ) -> Option<ProxyWorkTotals> {
         self.calculated_at = Some(now);
         let send = self.sent.as_ref().is_none_or(|sent| {
-            has_totals_to_send(&sent.queued, &totals.queued)
-                || has_totals_to_send(&sent.running, &totals.running)
+            has_totals_to_send(by_name(&sent.queued), by_name(&totals.queued))
+                || has_totals_to_send(by_name(&sent.running), by_name(&totals.running))
+                || has_totals_to_send(
+                    by_job_size(&sent.queued_by_job_size),
+                    by_job_size(&totals.queued_by_job_size),
+                )
         });
         send.then(|| self.sent.insert(totals).clone())
     }
 }
 
-fn has_totals_to_send(sent: &[(String, JobTotals)], current: &[(String, JobTotals)]) -> bool {
-    let mut by_key: BTreeMap<&str, (JobTotals, JobTotals)> = BTreeMap::new();
+fn by_name(totals: &[(String, JobTotals)]) -> impl Iterator<Item = (&str, JobTotals)> {
+    totals.iter().map(|(name, totals)| (name.as_str(), *totals))
+}
+
+fn by_job_size(totals: &[JobSizeTotals]) -> impl Iterator<Item = ((&str, u32, u64), JobTotals)> {
+    totals.iter().map(|size| {
+        let key = (
+            size.architecture.as_str(),
+            size.max_job_cores,
+            size.job_ram_mb,
+        );
+        (key, size.totals)
+    })
+}
+
+fn has_totals_to_send<K: Ord>(
+    sent: impl Iterator<Item = (K, JobTotals)>,
+    current: impl Iterator<Item = (K, JobTotals)>,
+) -> bool {
+    let mut by_key: BTreeMap<K, (JobTotals, JobTotals)> = BTreeMap::new();
     for (key, totals) in sent {
-        by_key.entry(key).or_default().0 = *totals;
+        by_key.entry(key).or_default().0 = totals;
     }
     for (key, totals) in current {
-        by_key.entry(key).or_default().1 = *totals;
+        by_key.entry(key).or_default().1 = totals;
     }
     by_key.values().any(|(sent, current)| {
         amounts(sent)
@@ -112,8 +135,12 @@ mod tests {
         let start = Instant::now();
         let mut last = ProxyWorkTotalsLastCalculationAndSend::default();
         let mut sends = |queued, running| {
-            last.update_sent_totals(ProxyWorkTotals { queued, running }, start)
-                .is_some()
+            let totals = ProxyWorkTotals {
+                queued,
+                running,
+                ..ProxyWorkTotals::default()
+            };
+            last.update_sent_totals(totals, start).is_some()
         };
 
         assert!(sends(vec![], vec![]), "a new session gets the totals once");
@@ -130,5 +157,32 @@ mod tests {
 
         assert!(!last.can_recalculate(start + Duration::from_millis(999)));
         assert!(last.can_recalculate(start + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn sends_when_queued_jobs_move_to_another_size_with_equal_totals() {
+        let totals = JobTotals {
+            jobs: 1,
+            ..JobTotals::default()
+        };
+        let report = |job_ram_mb| ProxyWorkTotals {
+            queued: vec![("x86_64-linux".into(), totals)],
+            running: vec![],
+            queued_by_job_size: vec![JobSizeTotals {
+                architecture: "x86_64-linux".into(),
+                max_job_cores: 1,
+                job_ram_mb,
+                totals,
+            }],
+        };
+        let now = Instant::now();
+        let mut last = ProxyWorkTotalsLastCalculationAndSend::default();
+
+        assert!(last.update_sent_totals(report(2_048), now).is_some());
+        assert!(last.update_sent_totals(report(2_048), now).is_none());
+        assert_eq!(
+            last.update_sent_totals(report(65_536), now),
+            Some(report(65_536))
+        );
     }
 }
