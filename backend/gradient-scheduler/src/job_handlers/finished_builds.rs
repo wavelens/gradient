@@ -103,16 +103,16 @@ impl Scheduler {
                             .map(|(_, pending)| pending.derivation),
                     );
                 }
-                BuildSaveResult::ClaimRejected | BuildSaveResult::InputsDiffer => {
+                BuildSaveResult::ClaimRejected
+                | BuildSaveResult::InputsDiffer
+                | BuildSaveResult::InputNotSaved => {
                     builds_to_queue.push(build.derivation);
                 }
                 BuildSaveResult::Failed(error) => {
                     warn!(worker_id = %worker, job_id = build.assignment.job_id(), %error, "The server failed to save the finished builds. The builds go back into the queue.");
                     builds_to_queue.push(build.derivation);
                 }
-                BuildSaveResult::BuildAborted
-                | BuildSaveResult::InputNotSaved
-                | BuildSaveResult::EvaluationRecordsPending => {}
+                BuildSaveResult::BuildAborted | BuildSaveResult::EvaluationRecordsPending => {}
             }
         }
         let next = self

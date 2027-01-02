@@ -2329,31 +2329,17 @@ impl SchedulerCore {
         &mut self,
         job_ids: Vec<String>,
     ) -> StartedBuildsAndFinishedBatches {
-        let mut started = Vec::new();
-        let mut saving = Vec::new();
         let mut finished_jobs_by_worker: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for job_id in job_ids {
-            let Some(waiting) = self
+        for job_id in &job_ids {
+            if let Some(waiting) = self
                 .uncommitted_assignments
-                .early_assignment_for_job(&job_id)
-            else {
-                continue;
-            };
-            let PendingJob::Compute(mut build) = waiting.job.clone() else {
-                continue;
-            };
-            build.ready_at = gradient_types::now();
-            if waiting.saves_build() || waiting.finished.is_some() {
+                .early_assignment_for_job(job_id)
+                .filter(|waiting| waiting.finished.is_some())
+            {
                 finished_jobs_by_worker
                     .entry(waiting.worker.clone())
                     .or_default()
-                    .push(job_id);
-                saving.extend(build.derivation_build);
-                continue;
-            }
-            let job = PendingJob::Compute(build.clone());
-            if self.start_or_withdraw_waiting_job(&job_id, job).is_none() {
-                started.push(build);
+                    .push(job_id.clone());
             }
         }
         let finished = finished_jobs_by_worker
@@ -2370,6 +2356,29 @@ impl SchedulerCore {
                 self.collect_finished_builds(&worker, job_ids, saved_inputs)
             })
             .collect();
+
+        let mut started = Vec::new();
+        let mut saving = Vec::new();
+        for job_id in job_ids {
+            let Some(waiting) = self
+                .uncommitted_assignments
+                .early_assignment_for_job(&job_id)
+            else {
+                continue;
+            };
+            let PendingJob::Compute(mut build) = waiting.job.clone() else {
+                continue;
+            };
+            if waiting.saves_build() {
+                saving.extend(build.derivation_build);
+                continue;
+            }
+            build.ready_at = gradient_types::now();
+            let job = PendingJob::Compute(build.clone());
+            if self.start_or_withdraw_waiting_job(&job_id, job).is_none() {
+                started.push(build);
+            }
+        }
         StartedBuildsAndFinishedBatches {
             started,
             saving,
