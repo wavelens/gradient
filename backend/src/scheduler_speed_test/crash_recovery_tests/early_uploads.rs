@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 
 use gradient_storage::NarStore;
+use gradient_storage::log_chunk::read_chunks;
 use gradient_wire::types::{BuildSpec, BuildStage, WorkerBuildInput};
 use gradient_worker_client::testing::{Assignment, ProtoPeer};
 
@@ -52,17 +53,29 @@ fn output_path(assignment: &Assignment) -> &str {
 async fn connect_test_build_worker(
     setup: &CrashRecoveryTestSetup,
     server: &RunningServer,
+    worker_index: usize,
+    running: &[&Assignment],
 ) -> ProtoPeer {
     let capabilities = GradientCapabilities {
         build: true,
         ..Default::default()
     };
-    let spec = worker_connection_settings(setup.test.project, build_worker_id(0), capabilities);
+    let spec = worker_connection_settings(
+        setup.test.project,
+        build_worker_id(worker_index),
+        capabilities,
+    );
     let worker = ProtoPeer::connect(&server.proto_url, spec).await.unwrap();
-    let no_running_jobs = ClientMessage::RunningJobs {
-        assignments: Vec::new(),
+    let running_jobs = ClientMessage::RunningJobs {
+        assignments: running
+            .iter()
+            .map(|assignment| RunningAssignment {
+                assignment_id: assignment.assignment_id.clone(),
+                kind: JobKind::Build,
+            })
+            .collect(),
     };
-    worker.send(no_running_jobs).await.unwrap();
+    worker.send(running_jobs).await.unwrap();
     send_worker_metrics(&worker, 0.0).await.unwrap();
     let limit = ClientMessage::JobLimit {
         kind: JobKind::Build,
@@ -170,6 +183,24 @@ async fn send_early_report(worker: &ProtoPeer, input: &Assignment, assignment: &
     send_update(worker, assignment, report).await;
 }
 
+async fn send_log(worker: &ProtoPeer, assignment: &Assignment, text: &str) {
+    let chunk = ClientMessage::LogChunk {
+        job_id: assignment.job_id.clone(),
+        data: text.to_owned().into_bytes().into(),
+    };
+    worker.send(chunk).await.unwrap();
+}
+
+async fn wait_until_job_aborted(worker: &mut ProtoPeer, assignment: &Assignment) {
+    worker
+        .recv_until(|message| match message {
+            ServerMessage::AbortJob { job_id, .. } if job_id == assignment.job_id => Some(()),
+            _ => None,
+        })
+        .await
+        .unwrap();
+}
+
 async fn upload_and_complete(worker: &ProtoPeer, assignment: &Assignment) {
     let nars = compress_outputs_for_upload(build_of(assignment), output_path_nar)
         .await
@@ -194,7 +225,7 @@ impl WorkerChainWithEarlyUploads {
             .await
             .expect("the evaluation job ends");
 
-        let mut worker = connect_test_build_worker(&setup, &setup.server).await;
+        let mut worker = connect_test_build_worker(&setup, &setup.server, 0, &[]).await;
         let (first, unstored_inputs) = accept_next_job_with_unstored_inputs(&mut worker).await;
         assert!(!unstored_inputs);
         send_finished_build_reports(&worker, &first).await;
@@ -231,6 +262,48 @@ impl WorkerChainWithEarlyUploads {
         };
         chain.wait_until_counts([(0, 0), (0, 1), (0, 1)]).await;
         chain
+    }
+
+    async fn save_reported_builds(&mut self) -> ProtoPeer {
+        let worker = self.worker.take().unwrap();
+        upload_and_complete(&worker, &self.builds[0]).await;
+        self.wait_until_counts([(1, 1), (1, 1), (1, 1)]).await;
+        assert_eq!(self.rejected_early_uploads().await, 0);
+        let mut worker = Arc::into_inner(worker).expect("every upload ended");
+        for steps in self.builds.windows(2) {
+            let (job_id, paths) = worker.recv_until(committed_inputs).await.unwrap();
+            assert_eq!(job_id, steps[1].job_id);
+            assert_eq!(paths, [used_output(output_path(&steps[0]))]);
+        }
+        worker
+    }
+
+    async fn stored_log(&self, assignment: &Assignment) -> Option<String> {
+        let dispatch = &assignment.assignment_id;
+        let attempt =
+            format!("SELECT id::text FROM build_attempt WHERE dispatched_job = '{dispatch}'");
+        let attempts = self.setup.test.db.texts(&attempt).await;
+        let [attempt] = attempts.as_slice() else {
+            panic!("{attempts:?} instead of one build attempt");
+        };
+        let chunks =
+            format!("SELECT id::text FROM build_log_chunk WHERE build_attempt = '{attempt}'");
+        let chunk_count = self.setup.test.db.texts(&chunks).await.len();
+        let storage = self.setup.test.log_storage.as_ref();
+        let log = read_chunks(storage, attempt.parse().unwrap(), chunk_count as u32);
+        (chunk_count > 0).then_some(log.await.unwrap())
+    }
+
+    async fn wait_until_log_stored(&self, assignment: &Assignment, expected: &str) {
+        let mut log = None;
+        let wait = async {
+            while log.as_deref() != Some(expected) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                log = self.stored_log(assignment).await;
+            }
+        };
+        let stored = tokio::time::timeout(DEADLINE, wait).await;
+        assert!(stored.is_ok(), "{log:?} instead of {expected:?}");
     }
 
     async fn path_row_and_object_counts(&self, output: &str) -> (usize, usize) {
@@ -279,7 +352,7 @@ impl WorkerChainWithEarlyUploads {
     }
 
     async fn second_worker_builds(&self, server: &RunningServer) {
-        let mut worker = connect_test_build_worker(&self.setup, server).await;
+        let mut worker = connect_test_build_worker(&self.setup, server, 0, &[]).await;
         let mut waiting: HashMap<String, Assignment> = HashMap::new();
         let mut built = Vec::new();
         while built.len() < CHAIN_LENGTH {
@@ -332,19 +405,53 @@ async fn a_failed_build_in_the_middle_of_a_chain_removes_the_finished_uploads_af
 async fn reported_early_builds_are_saved_as_soon_as_their_input_is_saved() {
     let mut chain = WorkerChainWithEarlyUploads::start(EarlyReport::WithUsedInputs).await;
 
-    let worker = chain.worker.take().unwrap();
-    upload_and_complete(&worker, &chain.builds[0]).await;
-    chain.wait_until_counts([(1, 1), (1, 1), (1, 1)]).await;
+    let worker = chain.save_reported_builds().await;
 
-    assert_eq!(chain.rejected_early_uploads().await, 0);
-    let mut worker = Arc::into_inner(worker).expect("every upload ended");
-    for steps in chain.builds.windows(2) {
-        let (job_id, paths) = worker.recv_until(committed_inputs).await.unwrap();
-        assert_eq!(job_id, steps[1].job_id);
-        assert_eq!(paths, [used_output(output_path(&steps[0]))]);
-        worker.complete(&steps[1]).await.unwrap();
+    for build in &chain.builds[1..] {
+        worker.complete(build).await.unwrap();
     }
     drop(worker);
+    chain.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn builds_saved_with_input_are_logged_and_readable_after_completion() {
+    let mut chain = WorkerChainWithEarlyUploads::start(EarlyReport::WithUsedInputs).await;
+    let worker = chain.save_reported_builds().await;
+
+    for build in &chain.builds[1..] {
+        send_log(&worker, build, output_path(build)).await;
+        worker.complete(build).await.unwrap();
+    }
+
+    for build in &chain.builds[1..] {
+        chain.wait_until_log_stored(build, output_path(build)).await;
+    }
+    drop(worker);
+    chain.setup.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn saved_build_log_can_be_resent_only_by_same_worker_after_disconnect() {
+    let mut chain = WorkerChainWithEarlyUploads::start(EarlyReport::WithUsedInputs).await;
+    drop(chain.save_reported_builds().await);
+    let (setup, build) = (&chain.setup, &chain.builds[1]);
+
+    let mut other = connect_test_build_worker(setup, &setup.server, 1, &[build]).await;
+    wait_until_job_aborted(&mut other, build).await;
+    send_log(&other, build, "log of another worker").await;
+    let worker = connect_test_build_worker(setup, &setup.server, 0, &[build]).await;
+    send_log(&worker, build, "log of the build").await;
+    worker.complete(build).await.unwrap();
+    chain.wait_until_log_stored(build, "log of the build").await;
+    setup
+        .wait_until_final_report_saved(&build.assignment_id)
+        .await;
+    drop(worker);
+
+    let mut worker = connect_test_build_worker(setup, &setup.server, 0, &[build]).await;
+    wait_until_job_aborted(&mut worker, build).await;
+    drop((other, worker));
     chain.setup.finish().await;
 }
 

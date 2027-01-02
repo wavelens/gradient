@@ -201,6 +201,7 @@ pub(crate) struct ActiveJobs(
     Arc<gradient_util::sync::Mutex<HashMap<String, WaitingJob>>>,
     Arc<gradient_util::sync::Mutex<HashMap<String, DispatchedJobId>>>,
     Arc<gradient_util::sync::Mutex<HashMap<String, EarlyInputDownload>>>,
+    Arc<gradient_util::sync::Mutex<HashMap<String, DispatchedJobId>>>,
 );
 
 impl ActiveJobs {
@@ -468,9 +469,46 @@ impl ActiveJobs {
     }
 
     fn is_saved_with_build(&self, job_id: &str, stated_assignment_id: &str) -> bool {
-        self.0.lock().get(job_id).is_some_and(|job| {
-            job.is_saved_with_build() && stated_assignment_id.parse() == Ok(job.assignment_id)
-        })
+        let Ok(stated) = stated_assignment_id.parse() else {
+            return false;
+        };
+        let active = self
+            .0
+            .lock()
+            .get(job_id)
+            .is_some_and(|job| job.is_saved_with_build() && job.assignment_id == stated);
+        active || self.5.lock().get(job_id) == Some(&stated)
+    }
+
+    fn remove_if_saved_with_build(
+        &self,
+        job_id: &str,
+        stated_assignment_id: &str,
+    ) -> Option<DispatchedJobId> {
+        if !self.is_saved_with_build(job_id, stated_assignment_id) {
+            return None;
+        }
+        let assignment_id = stated_assignment_id.parse().ok()?;
+        self.remove_if_assignment_id(job_id, assignment_id);
+        let mut saved = self.5.lock();
+        if saved.get(job_id) == Some(&assignment_id) {
+            saved.remove(job_id);
+        }
+        Some(assignment_id)
+    }
+
+    fn mark_saved_with_build(&self, jobs: Vec<(String, DispatchedJobId)>) {
+        self.5.lock().extend(jobs);
+    }
+
+    fn build_job_assignment_id(&self, job_id: &str) -> Option<DispatchedJobId> {
+        let active = self
+            .0
+            .lock()
+            .get(job_id)
+            .filter(|job| job.pending.derivation_build().is_some())
+            .map(|job| job.assignment_id);
+        active.or_else(|| self.5.lock().get(job_id).copied())
     }
 
     pub(crate) fn cancel_waiting_uploads(&self) {
@@ -729,6 +767,7 @@ impl From<HashMap<String, ActiveJob>> for ActiveJobs {
     fn from(jobs: HashMap<String, ActiveJob>) -> Self {
         Self(
             Arc::new(gradient_util::sync::Mutex::new(jobs)),
+            Arc::default(),
             Arc::default(),
             Arc::default(),
             Arc::default(),
@@ -1036,8 +1075,11 @@ impl<'a> InboundContext<'a> {
                 self.forget_uploads(&job_id, assignment_id.parse().ok(), uploads)
                     .await;
                 let logs_flushed = self.logs.finished(self.log_target(&job_id));
-                if self.active.is_saved_with_build(&job_id, &assignment_id) {
-                    self.on_saved_build_completed(&job_id, report);
+                if let Some(saved) = self
+                    .active
+                    .remove_if_saved_with_build(&job_id, &assignment_id)
+                {
+                    self.scheduler.handle_saved_build_completed(saved, report);
                     return true;
                 }
                 let assignment_id = match self.owned_final_job(&job_id, &assignment_id).await {
@@ -1070,8 +1112,11 @@ impl<'a> InboundContext<'a> {
                 self.forget_uploads(&job_id, assignment_id.parse().ok(), uploads)
                     .await;
                 let logs_flushed = self.logs.finished(self.log_target(&job_id));
-                if self.active.is_saved_with_build(&job_id, &assignment_id) {
-                    self.on_saved_build_completed(&job_id, report);
+                if let Some(saved) = self
+                    .active
+                    .remove_if_saved_with_build(&job_id, &assignment_id)
+                {
+                    self.scheduler.handle_saved_build_completed(saved, report);
                     return true;
                 }
                 let assignment_id = match self.owned_final_job(&job_id, &assignment_id).await {
@@ -2045,6 +2090,8 @@ impl<'a> InboundContext<'a> {
         info!(peer_id = %self.peer_id, reattached = reclaimed.reattached.len(), unknown = reclaimed.unknown.len(), waiting = reclaimed.jobs_waiting_for_nodes.len(), "RunningJobs");
         self.active.reattach(&reclaimed.reattached);
         self.active
+            .mark_saved_with_build(reclaimed.jobs_with_saved_builds);
+        self.active
             .mark_waiting_for_takeover(&reclaimed.jobs_waiting_for_nodes);
         self.abort_unknown(reclaimed.unknown).await
     }
@@ -2154,21 +2201,17 @@ impl<'a> InboundContext<'a> {
         }
     }
 
-    fn on_saved_build_completed(&self, job_id: &str, report: ReportedTimeline) {
-        if let Some(job) = self.active.remove(job_id) {
-            self.scheduler
-                .handle_saved_build_completed(job.assignment_id, report);
-        }
-    }
-
     async fn on_draining(&mut self) {
         info!(peer_id = %self.peer_id, "worker draining");
         self.scheduler.mark_worker_draining(self.peer_id).await;
     }
 
     fn log_target(&self, job_id: &str) -> Option<LogTarget> {
-        match (self.active.build(job_id), self.active.exec_attempt(job_id)) {
-            (Some(build), _) => Some(LogTarget::Build(build)),
+        match (
+            self.active.build_job_assignment_id(job_id),
+            self.active.exec_attempt(job_id),
+        ) {
+            (Some(assignment), _) => Some(LogTarget::Build(assignment)),
             (None, Some(attempt)) => Some(LogTarget::ExecAttempt(attempt)),
             (None, None) => None,
         }
@@ -5075,12 +5118,12 @@ mod running_jobs_tests {
         assert_eq!(session.active.build(&key), Some(shared_build));
         session
             .logs
-            .finished(Some(LogTarget::Build(shared_build)))
+            .finished(Some(LogTarget::Build(a1)))
             .await
             .unwrap();
         assert_eq!(
             *written.lock(),
-            vec![(LogTarget::Build(shared_build), b"line".to_vec())]
+            vec![(LogTarget::Build(a1), b"line".to_vec())]
         );
     }
 

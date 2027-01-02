@@ -13,7 +13,7 @@ use gradient_db::scheduling::assignment_record::{
     abandon_open_assignments, assignment_rows, eval_of_key, exec_job_of_key,
     move_open_jobs_to_connection, shared_build_of_key,
 };
-use gradient_entity::dispatched_job::Model as MDispatchedJob;
+use gradient_entity::dispatched_job::{DispatchedJobOutcome, Model as MDispatchedJob};
 use gradient_graph::OrphanCause;
 use gradient_pool::score::RamNeed;
 use gradient_types::*;
@@ -32,6 +32,7 @@ pub struct Reclaimed {
     pub reattached: Vec<Reattached>,
     pub unknown: Vec<(DispatchedJobId, Option<String>)>,
     pub jobs_waiting_for_nodes: Vec<JobWaitingForNodes>,
+    pub jobs_with_saved_builds: Vec<(String, DispatchedJobId)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +65,8 @@ impl Scheduler {
         let (listed, unmoved) = self
             .move_dispatch_rows(worker_id, without_repeats(listed), connection)
             .await;
+        let (jobs_with_saved_builds, unmoved) =
+            split_assignments_by_saved_build(worker_id, unmoved);
         let (waiting_attempts, mut jobs_waiting_for_nodes, mut unknown) = self
             .mark_takeover_waiting(worker_id, connection, unmoved)
             .await;
@@ -72,9 +75,13 @@ impl Scheduler {
         let rows = match assignment_rows(&self.db.worker_db, &held.unresolved).await {
             Ok(rows) => rows,
             Err(e) => {
-                return self
+                let kept = self
                     .keep_holding(worker_id, held, unknown, jobs_waiting_for_nodes, e.into())
                     .await;
+                return Reclaimed {
+                    jobs_with_saved_builds,
+                    ..kept
+                };
             }
         };
         let (rows, unresolved_unknown) = classify_listed(worker_id, &held.unresolved, rows);
@@ -82,9 +89,13 @@ impl Scheduler {
         let row_jobs = match self.pending_jobs_of_rows(&rows).await {
             Ok(row_jobs) => row_jobs,
             Err(e) => {
-                return self
+                let kept = self
                     .keep_holding(worker_id, held, unknown, jobs_waiting_for_nodes, e)
                     .await;
+                return Reclaimed {
+                    jobs_with_saved_builds,
+                    ..kept
+                };
             }
         };
         let settled = settle_rows(rows, row_jobs);
@@ -127,6 +138,7 @@ impl Scheduler {
             reattached,
             unknown,
             jobs_waiting_for_nodes,
+            jobs_with_saved_builds,
         }
     }
 
@@ -163,6 +175,7 @@ impl Scheduler {
             reattached: held.reattached,
             unknown,
             jobs_waiting_for_nodes,
+            jobs_with_saved_builds: Vec::new(),
         }
     }
 
@@ -421,6 +434,33 @@ fn stored_core_count(job_context: &serde_json::Value) -> Option<u32> {
 fn stored_ram_need(job_context: &serde_json::Value) -> Option<RamNeed> {
     let ram_need = job_context.get("estimate")?.get("ram_need")?;
     RamNeed::deserialize(ram_need).ok()
+}
+
+type ListedRow = (DispatchedJobId, Option<MDispatchedJob>);
+
+fn split_assignments_by_saved_build(
+    worker_id: &str,
+    listed: Vec<ListedRow>,
+) -> (Vec<(String, DispatchedJobId)>, Vec<ListedRow>) {
+    let mut saved = Vec::new();
+    let mut rest = Vec::new();
+    for (id, row) in listed {
+        let saved_job = row
+            .as_ref()
+            .filter(|row| {
+                row.worker_id == worker_id
+                    && row.cluster_attempt.is_none()
+                    && row.outcome == Some(DispatchedJobOutcome::Completed)
+                    && row.worker_elapsed_ms.is_none()
+            })
+            .and_then(|row| row.job_id.clone())
+            .filter(|job_id| shared_build_of_key(job_id).is_some());
+        match saved_job {
+            Some(job_id) => saved.push((job_id, id)),
+            None => rest.push((id, row)),
+        }
+    }
+    (saved, rest)
 }
 
 fn settle_rows(rows: Vec<MDispatchedJob>, mut row_jobs: RowJobs) -> SettledRows {

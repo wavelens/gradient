@@ -14,7 +14,7 @@ use gradient_db::build_log_chunks::LogAttempt;
 use gradient_db::status::build_log_upload::BuildLogChunkWriter;
 use gradient_db::{DbContext, WorkerDb};
 use gradient_storage::LogStorage;
-use gradient_types::ids::{BuildAttemptId, DerivationBuildId, ExecJobAttemptId};
+use gradient_types::ids::{BuildAttemptId, DispatchedJobId, ExecJobAttemptId};
 use gradient_util::shutdown::{CancellationToken, Shutdown};
 use gradient_util::sync::Mutex;
 use gradient_wire::PAUSE_JOB_LOG_SINCE;
@@ -40,7 +40,7 @@ const MIN_COUNTED_CHUNK_BYTES: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum LogTarget {
-    Build(DerivationBuildId),
+    Build(DispatchedJobId),
     ExecAttempt(ExecJobAttemptId),
 }
 
@@ -256,16 +256,16 @@ async fn forward_pause_continue(
 
 #[derive(Default)]
 struct UnfinishedAttempts {
-    by_build: HashMap<DerivationBuildId, BuildAttemptId>,
+    by_build: HashMap<DispatchedJobId, BuildAttemptId>,
     exec: HashSet<ExecJobAttemptId>,
 }
 
 impl UnfinishedAttempts {
     fn take(&mut self, logs: LogsToFinish) -> Vec<LogAttempt> {
         match logs {
-            LogsToFinish::FinishTargetLog(LogTarget::Build(build)) => self
+            LogsToFinish::FinishTargetLog(LogTarget::Build(assignment)) => self
                 .by_build
-                .remove(&build)
+                .remove(&assignment)
                 .map(LogAttempt::from)
                 .into_iter()
                 .collect(),
@@ -449,13 +449,16 @@ async fn append_to_storage(
                 .append_and_store_chunks(db, log_storage, attempt, &text)
                 .await
         }
-        LogTarget::Build(build) => {
-            match gradient_db::scheduling::build_attempt::running_attempt_id(db, build)
+        LogTarget::Build(assignment) => {
+            match gradient_db::scheduling::build_attempt::log_writable_attempt_id(db, assignment)
                 .await
                 .unwrap_or(None)
             {
                 Some(attempt) => {
-                    let replaced = unfinished_attempts.lock().by_build.insert(build, attempt);
+                    let replaced = unfinished_attempts
+                        .lock()
+                        .by_build
+                        .insert(assignment, attempt);
                     if let Some(replaced) = replaced.filter(|replaced| *replaced != attempt) {
                         finish_attempt_log(db, log_storage, writer, replaced).await;
                     }
@@ -464,7 +467,7 @@ async fn append_to_storage(
                         .await
                 }
                 None => {
-                    debug!(%build, bytes = data.len(), "log chunk dropped: no running attempt for the shared build");
+                    debug!(%assignment, bytes = data.len(), "log chunk dropped: no running or completed attempt for the assignment");
                     return;
                 }
             }
@@ -499,7 +502,7 @@ mod tests {
                 }
             }
         });
-        let build = LogTarget::Build(DerivationBuildId::now_v7());
+        let build = LogTarget::Build(DispatchedJobId::now_v7());
 
         lane.append(build, "job", b"one".to_vec()).await;
         lane.append(build, "job", b"two".to_vec()).await;
@@ -529,7 +532,7 @@ mod tests {
     async fn hanging_writes_and_pending_updates_hold_back_no_job_end_of_another_job() {
         let shutdown = Shutdown::new();
         let written = Written::default();
-        let new_target = |()| LogTarget::Build(DerivationBuildId::now_v7());
+        let new_target = |()| LogTarget::Build(DispatchedJobId::now_v7());
         let (hanging, update_pending, own) =
             ([(); 10].map(new_target), new_target(()), new_target(()));
         let lane = LogLane::spawn(&shutdown, {
@@ -570,7 +573,7 @@ mod tests {
         let (written, storage_slots) = (Written::default(), Arc::new(Semaphore::new(0)));
         let [old, new] =
             [(); 2].map(|()| LogLane::spawn(&shutdown, slow_storage(&written, &storage_slots)));
-        let build = LogTarget::Build(DerivationBuildId::now_v7());
+        let build = LogTarget::Build(DispatchedJobId::now_v7());
 
         for line in [b"1", b"2", b"3"] {
             old.append(build, "job", line.to_vec()).await;
@@ -611,7 +614,7 @@ mod tests {
             slow_storage(&written, &storage_slots),
             |_| async {},
         );
-        let targets = [(); JOBS].map(|()| LogTarget::Build(DerivationBuildId::now_v7()));
+        let targets = [(); JOBS].map(|()| LogTarget::Build(DispatchedJobId::now_v7()));
 
         for (job, target) in targets.into_iter().enumerate() {
             let bytes = 250 * 1024 + if job == 7 { 100 * 1024 } else { job };
@@ -652,7 +655,7 @@ mod tests {
                 async {}
             },
         );
-        let build = LogTarget::Build(DerivationBuildId::now_v7());
+        let build = LogTarget::Build(DispatchedJobId::now_v7());
         for line in [b"1", b"2", b"3"] {
             lane.append(build, "job", line.to_vec()).await;
         }
@@ -682,7 +685,7 @@ mod tests {
             slow_storage(&written, &storage_slots),
             |_| async {},
         );
-        let [noisy, quiet] = [(); 2].map(|()| LogTarget::Build(DerivationBuildId::now_v7()));
+        let [noisy, quiet] = [(); 2].map(|()| LogTarget::Build(DispatchedJobId::now_v7()));
         let paused = |hold_logs_back| ServerMessage::SetJobLogPaused {
             job_id: "noisy".into(),
             hold_logs_back,
@@ -723,7 +726,7 @@ mod tests {
             slow_storage(&written, &storage_slots),
             |_| async {},
         );
-        let build = LogTarget::Build(DerivationBuildId::now_v7());
+        let build = LogTarget::Build(DispatchedJobId::now_v7());
 
         for _ in 0..CHUNKS {
             let chunk = vec![b'x'; SESSION_LOG_BYTES_LIMIT / CHUNKS];
@@ -762,7 +765,7 @@ mod tests {
                 async move { finished.lock().push(logs) }
             }
         });
-        let build = LogTarget::Build(DerivationBuildId::now_v7());
+        let build = LogTarget::Build(DispatchedJobId::now_v7());
 
         lane.finished(Some(build)).await.unwrap();
         assert!(lane.finished(None).await.is_err());
@@ -789,7 +792,7 @@ mod tests {
         let (ended, open) = (ExecJobAttemptId::now_v7(), ExecJobAttemptId::now_v7());
         let build_attempt = BuildAttemptId::now_v7();
         let mut unfinished = UnfinishedAttempts {
-            by_build: HashMap::from([(DerivationBuildId::now_v7(), build_attempt)]),
+            by_build: HashMap::from([(DispatchedJobId::now_v7(), build_attempt)]),
             exec: HashSet::from([ended, open]),
         };
 
@@ -842,7 +845,7 @@ mod tests {
                 async move { written.lock().push(data) }
             }
         });
-        let build = LogTarget::Build(DerivationBuildId::now_v7());
+        let build = LogTarget::Build(DispatchedJobId::now_v7());
         let (start_applied, applied) = oneshot::channel();
 
         lane.append(build, "job", b"before".to_vec()).await;

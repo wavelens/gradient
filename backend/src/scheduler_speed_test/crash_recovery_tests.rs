@@ -13,6 +13,7 @@ use gradient_entity::evaluation::{self, EvaluationStatus};
 use gradient_fixtures::database::TestDatabase;
 use gradient_graph::testing;
 use gradient_scheduler::Scheduler;
+use gradient_test_support::log_storage::InMemoryLogStorage;
 use gradient_types::ids::{EvaluationId, ProjectId};
 use gradient_util::shutdown::Shutdown;
 use gradient_wire::messages::{
@@ -128,6 +129,7 @@ struct ServerRestartState {
     secret_path: String,
     _secret_file: NamedTempFile,
     nar_upload_dir: Arc<TempDir>,
+    log_storage: Arc<InMemoryLogStorage>,
     _upstream_cache: FakeCacheServer,
 }
 
@@ -143,7 +145,7 @@ impl ServerRestartState {
         let upstream_cache = FakeCacheServer::start().await.unwrap();
         let (secret_file, secret_path) = testing::secret_file();
         let evaluation = EvaluationId::now_v7();
-        let db = seed_scheduler_test_database(evaluation, &secret_path, &upstream_cache.url, 1)
+        let db = seed_scheduler_test_database(evaluation, &secret_path, &upstream_cache.url, 2)
             .await
             .unwrap();
         Self {
@@ -153,6 +155,7 @@ impl ServerRestartState {
             secret_path,
             _secret_file: secret_file,
             nar_upload_dir: Arc::new(TempDir::new().unwrap()),
+            log_storage: Arc::default(),
             _upstream_cache: upstream_cache,
         }
     }
@@ -162,6 +165,7 @@ impl ServerRestartState {
         let database = PgConnectOptions::new().database(self.db.name());
         let secret_path = self.secret_path.clone();
         let nar_upload_dir = Arc::clone(&self.nar_upload_dir);
+        let log_storage = Arc::clone(&self.log_storage);
         let (shutdown, scheduler, proto_url) = runtime
             .handle()
             .spawn(async move {
@@ -171,6 +175,7 @@ impl ServerRestartState {
                     secret_path,
                     NonZeroUsize::new(4).unwrap(),
                     &nar_upload_dir,
+                    log_storage,
                 )
                 .unwrap();
                 let (scheduler, proto_url) = start_worker_server(&state).await.unwrap();
@@ -549,6 +554,21 @@ impl CrashRecoveryTestSetup {
             self.test.evaluation().await.status,
             EvaluationStatus::Aborted
         );
+    }
+
+    async fn wait_until_final_report_saved(&self, assignment_id: &str) {
+        let report = format!(
+            "SELECT id::text FROM dispatched_job \
+             WHERE id = '{assignment_id}' AND worker_elapsed_ms IS NOT NULL"
+        );
+        let saved = async {
+            while self.test.db.texts(&report).await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(DEADLINE, saved)
+            .await
+            .expect("the server saves the final report");
     }
 
     async fn wait_until_dispatch_row_closes(&self) {
