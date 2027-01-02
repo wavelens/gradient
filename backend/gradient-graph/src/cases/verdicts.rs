@@ -90,10 +90,7 @@ async fn v01c_an_only_evaluate_evaluation_wants_a_derivation_that_it_imports_dur
             e1,
             vec![
                 with_attr(with_output(drv(B, &[]), B_OUT), "pkg.b"),
-                with_ifd(with_attr(
-                    with_output(drv(A, &[]), A_OUT),
-                    "other.x86_64-linux.a",
-                )),
+                with_ifd(with_output(drv(A, &[]), A_OUT)),
             ],
         )
         .await,

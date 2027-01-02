@@ -747,33 +747,39 @@ async fn b12c_a_batch_saved_twice_leaves_the_rows_and_counters_of_the_first_save
 }
 
 #[tokio::test]
-async fn b12b_two_imports_with_one_name_both_get_an_entry_point() {
-    let e1 = EvaluationId::now_v7();
-    let case = Case::start(shape().evaluation(e1)).await;
+async fn b12b_imports_with_one_name_get_the_same_entry_points_in_any_order() {
+    let [first, second, third] = [A, B, C].map(|path| format!("{}-source.drv", &path[..32]));
+    let import = |path: &str| with_ifd(walked(path, &path[..32].replace('e', "0"), &[]));
     let name = "other.x86_64-linux.source";
-    let import = |drv, out| with_ifd(with_attr(walked(drv, out, &[]), name));
+    for batches in [
+        vec![vec![&first], vec![&second], vec![&third], vec![&second]],
+        vec![vec![&third], vec![&second], vec![&first], vec![&third]],
+        vec![vec![&second], vec![&third, &first]],
+        vec![vec![&third, &second, &first]],
+    ] {
+        let e1 = EvaluationId::now_v7();
+        let case = Case::start(shape().evaluation(e1)).await;
+        for batch in &batches {
+            let imports = batch.iter().map(|path| import(path)).collect();
+            walk(&case, e1, imports).await;
+        }
 
-    walk(&case, e1, vec![import(A, A_OUT)]).await;
-    walk(&case, e1, vec![import(B, B_OUT)]).await;
-    walk(&case, e1, vec![import(B, B_OUT)]).await;
-
-    let (a, b) = (case.derivation(A).await, case.derivation(B).await);
-    let mut named: Vec<_> = case
-        .entry_points(e1)
-        .await
-        .into_iter()
-        .map(|row| (row.eval, row.derivation))
-        .collect();
-    named.sort_unstable();
-    assert_eq!(
-        named,
-        vec![
-            (name.to_owned(), a.id),
-            (format!("{name}-{}", &b.hash[..8]), b.id)
-        ]
-    );
-    case.zero_drift("step 3").await;
-    case.finish().await;
+        let mut named: Vec<_> = case
+            .entry_points(e1)
+            .await
+            .into_iter()
+            .map(|row| (row.eval, row.derivation))
+            .collect();
+        named.sort_unstable();
+        let mut expected = vec![(name.to_owned(), case.derivation(&first).await.id)];
+        for path in [&second, &third] {
+            let id = case.derivation(path).await.id;
+            expected.push((format!("{name}-{}", &path[..8]), id));
+        }
+        assert_eq!(named, expected, "{batches:?}");
+        case.zero_drift("step 1").await;
+        case.finish().await;
+    }
 }
 
 #[tokio::test]

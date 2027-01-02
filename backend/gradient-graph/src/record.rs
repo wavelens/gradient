@@ -132,19 +132,31 @@ RETURNING id
             Texts("[]", 64), Texts("null", 64), TaskId, EvaluationId, Now,
         ];
 
+    RENAME_IMPORT_ON_HASH_CONFLICT = r#"
+UPDATE entry_point listed
+SET eval = listed.eval || '-' || left(d.hash, 8)
+FROM unnest($2::text[], $3::text[]) AS import(hash, eval), derivation d
+WHERE listed.evaluation = $1
+  AND listed.eval = import.eval
+  AND d.id = listed.derivation
+  AND d.ifd
+  AND d.hash COLLATE "C" > import.hash
+"#,
+        params = [EvaluationId, DerivationHashes(64), Texts("other.x86_64-linux.source", 64)];
+
     ENTRY_POINT_INSERT_HASH_SUFFIX = r#"
 INSERT INTO entry_point (id, task, evaluation, derivation, eval, created_at)
-SELECT e.id, $4, $5, e.derivation, e.eval, $6
-FROM unnest($1::uuid[], $2::uuid[], $3::text[]) AS e(id, derivation, eval)
+SELECT e.id, $5, $6, e.derivation, e.eval || '-' || left(e.hash, 8), $7
+FROM unnest($1::uuid[], $2::uuid[], $3::text[], $4::text[]) AS e(id, derivation, hash, eval)
 WHERE NOT EXISTS (
     SELECT 1 FROM entry_point known
-    WHERE known.evaluation = $5 AND known.derivation = e.derivation
+    WHERE known.evaluation = $6 AND known.eval = e.eval AND known.derivation = e.derivation
 )
 ON CONFLICT (evaluation, eval) DO NOTHING
 "#,
         params = [
-            NewUuids(64), DerivationIds(64), Texts("other.x86_64-linux.source-01234567", 64),
-            TaskId, EvaluationId, Now,
+            NewUuids(64), DerivationIds(64), DerivationHashes(64),
+            Texts("other.x86_64-linux.source", 64), TaskId, EvaluationId, Now,
         ];
 
     INPUT_SOURCE_INSERT = r#"
@@ -761,6 +773,7 @@ impl BatchWriter<'_> {
                     .zip(found.dependency_ids.iter().copied().map(DerivationId::new)),
             );
             resolved.push(DiscoveredDerivation {
+                architecture: found.architecture.clone(),
                 outputs: found
                     .outputs
                     .iter()
@@ -1466,6 +1479,7 @@ impl BatchWriter<'_> {
             return Ok((entry_point_drvs, 0));
         }
 
+        self.rename_imports_on_hash_conflict(derivations).await?;
         let exec_entry_points = self
             .ctx
             .worker_db
@@ -1491,6 +1505,31 @@ impl BatchWriter<'_> {
         Ok((entry_point_drvs, exec_entry_points))
     }
 
+    async fn rename_imports_on_hash_conflict(
+        &self,
+        derivations: &[DiscoveredDerivation],
+    ) -> Result<()> {
+        let (hashes, attrs): (Vec<String>, Vec<String>) = derivations
+            .iter()
+            .filter(|d| d.ifd)
+            .filter_map(|d| Some((drv_hash_name(&d.drv_path)?.0, d.attr.clone())))
+            .unzip();
+        if hashes.is_empty() {
+            return Ok(());
+        }
+
+        self.ctx
+            .worker_db
+            .execute_raw(RENAME_IMPORT_ON_HASH_CONFLICT.bind([
+                self.evaluation_id.into_inner().into(),
+                hashes.into(),
+                attrs.into(),
+            ]))
+            .await
+            .context("rename listed imports with an equal name")?;
+        Ok(())
+    }
+
     async fn insert_imported_entry_points_with_hash_suffix(
         &self,
         task_id: TaskId,
@@ -1499,8 +1538,9 @@ impl BatchWriter<'_> {
     ) -> Result<()> {
         let mut ids: Vec<uuid::Uuid> = Vec::new();
         let mut imported: Vec<uuid::Uuid> = Vec::new();
+        let mut hashes: Vec<String> = Vec::new();
         let mut attrs: Vec<String> = Vec::new();
-        for d in derivations.iter().filter(|d| d.ifd && !d.attr.is_empty()) {
+        for d in derivations.iter().filter(|d| d.ifd) {
             let (Some(id), Some((hash, _))) =
                 (drv_path_to_id.get(&d.drv_path), drv_hash_name(&d.drv_path))
             else {
@@ -1508,7 +1548,8 @@ impl BatchWriter<'_> {
             };
             ids.push(EntryPointId::now_v7().into_inner());
             imported.push(id.into_inner());
-            attrs.push(format!("{}-{}", d.attr, &hash[..8]));
+            hashes.push(hash);
+            attrs.push(d.attr.clone());
         }
         if ids.is_empty() {
             return Ok(());
@@ -1519,6 +1560,7 @@ impl BatchWriter<'_> {
             .execute_raw(ENTRY_POINT_INSERT_HASH_SUFFIX.bind([
                 ids.into(),
                 imported.into(),
+                hashes.into(),
                 attrs.into(),
                 task_id.into_inner().into(),
                 self.evaluation_id.into_inner().into(),
@@ -1604,6 +1646,12 @@ fn entry_point_licenses(licenses: &[License]) -> Licenses {
     )
 }
 
+fn built_entry_point_name(import: &DiscoveredDerivation) -> String {
+    drv_hash_name(&import.drv_path)
+        .map(|(_, name)| format!("other.{}.{name}", import.architecture))
+        .unwrap_or_default()
+}
+
 fn accepts_batches(status: EvaluationStatus, held: bool) -> bool {
     !EvaluationStatus::TERMINAL.contains(&status) && (status != EvaluationStatus::Building || held)
 }
@@ -1677,6 +1725,10 @@ pub(crate) async fn apply_batch(ctx: &DbContext, batch: &RecordBatch) -> Result<
                 .resolve_entry_points(&batch.entry_points, &mut resolved.by_path)
                 .await?,
         );
+        for import in derivations.iter_mut().filter(|d| d.ifd) {
+            import.attr = built_entry_point_name(import);
+        }
+        derivations.sort_by_cached_key(|d| d.ifd.then(|| d.drv_path.clone()));
         let ids = &resolved.by_path;
         writer.add_to_dependency_graph(&derivations, ids);
         writer

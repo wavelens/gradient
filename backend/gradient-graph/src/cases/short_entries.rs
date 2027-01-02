@@ -733,14 +733,19 @@ async fn report_earlier_derivation(
     later: EvaluationId,
     ifd: bool,
     output_stored: bool,
+    dependencies: &[&str],
 ) -> (Case, DiscoveredDerivation) {
     let case = Case::start(two_evaluations(earlier, later)).await;
     let import = DiscoveredDerivation {
         ifd,
-        ..with_attr(with_output(drv(C, &[]), C_OUT), "other.x86_64-linux.source")
+        ..with_attr(with_output(drv(C, dependencies), C_OUT), "pkg.real")
     };
-    case.walk(case.tasked(earlier, vec![import.clone()]).await)
-        .await;
+    let inputs = [(A, A_OUT), (B, B_OUT)]
+        .into_iter()
+        .filter(|(path, _)| dependencies.contains(path))
+        .map(|(path, out)| with_output(drv(path, &[]), out));
+    let batch = std::iter::once(import.clone()).chain(inputs).collect();
+    case.walk(case.tasked(earlier, batch).await).await;
     case.upstream_probed(&[C]).await;
     if output_stored {
         case.commit_nar(nar(C_OUT, "c")).await;
@@ -757,7 +762,8 @@ async fn report_earlier_derivation(
 async fn an_import_of_an_earlier_evaluation_is_listed_only_while_its_output_is_stored() {
     for (ifd, output_stored) in [(true, true), (true, false), (false, true)] {
         let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
-        let (case, import) = report_earlier_derivation(earlier, later, ifd, output_stored).await;
+        let (case, import) =
+            report_earlier_derivation(earlier, later, ifd, output_stored, &[]).await;
         let before = (case.sb(C).await, case.derivation(C).await.ifd);
 
         report(&case, later, Vec::new(), vec![import]).await;
@@ -765,7 +771,7 @@ async fn an_import_of_an_earlier_evaluation_is_listed_only_while_its_output_is_s
         let label = format!("import: {ifd}, output stored: {output_stored}");
         let names = entry_point_names(&case, later).await;
         if ifd && output_stored {
-            assert_eq!(names, ["other.x86_64-linux.source"], "{label}");
+            assert_eq!(names, ["other.x86_64-linux.c"], "{label}");
             assert_eq!(case.sb(C).await.status, Completed, "{label}");
         } else {
             assert!(names.is_empty(), "{label}");
@@ -781,26 +787,42 @@ async fn an_import_of_an_earlier_evaluation_is_listed_only_while_its_output_is_s
 #[tokio::test]
 async fn an_import_of_an_earlier_evaluation_that_runs_again_is_listed_once() {
     let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
-    let (case, import) = report_earlier_derivation(earlier, later, true, true).await;
+    let (case, import) = report_earlier_derivation(earlier, later, true, true, &[]).await;
     let full = DiscoveredDerivation {
         ifd: true,
-        ..with_attr(with_output(drv(C, &[]), C_OUT), &import.attr)
-    };
-    let same_name = DiscoveredDerivation {
-        ifd: true,
-        ..with_attr(with_output(drv(D, &[]), D_OUT), &import.attr)
+        ..with_output(drv(C, &[]), C_OUT)
     };
 
     report(&case, later, Vec::new(), vec![import]).await;
-    report(&case, later, vec![full, same_name], Vec::new()).await;
+    report(&case, later, vec![full], Vec::new()).await;
 
-    let hash = &case.derivation(D).await.hash[..8];
     assert_eq!(
         entry_point_names(&case, later).await,
-        [
-            "other.x86_64-linux.source".to_owned(),
-            format!("other.x86_64-linux.source-{hash}")
-        ]
+        ["other.x86_64-linux.c"]
+    );
+    case.zero_drift("the later evaluation").await;
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn a_stored_import_cannot_take_the_name_of_an_attribute() {
+    let (earlier, later) = (EvaluationId::now_v7(), EvaluationId::now_v7());
+    let (case, import) = report_earlier_derivation(earlier, later, true, true, &[]).await;
+    let attribute = with_attr(with_output(drv(D, &[]), D_OUT), &import.attr);
+
+    report(&case, later, Vec::new(), vec![import]).await;
+    report(&case, later, vec![attribute], Vec::new()).await;
+
+    assert_eq!(
+        case.entry_point(later, "pkg.real")
+            .await
+            .unwrap()
+            .derivation,
+        case.derivation(D).await.id
+    );
+    assert_eq!(
+        entry_point_names(&case, later).await,
+        ["other.x86_64-linux.c", "pkg.real"]
     );
     case.zero_drift("the later evaluation").await;
     case.finish().await;
